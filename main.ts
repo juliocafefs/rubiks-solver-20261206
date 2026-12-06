@@ -1,15 +1,22 @@
 // Rubik's Cube solver for make.fun's rubiks-cube-solver-01 (run 20261206).
 //
-// Design: a Kociemba-style coordinate solver in two stages.
-//   Stage A: two-phase IDA* (phase 1 into the <U,D,R2,L2,F2,B2> subgroup,
-//            phase 2 inside it) produces a first valid solution quickly.
-//   Stage B: full-cube IDA* over all 18 half-turn-metric moves, guided by the
-//            maximum of several admissible pattern-database heuristics (the
-//            phase-1 pruning tables, a corner-permutation table and two
-//            6-edge permutation tables), repeatedly lowers the incumbent's
-//            length under a fixed node budget. The inverse cube is searched
-//            the same way. Everything is budgeted by node counters only:
-//            no clock, no randomness, so two runs write identical bytes.
+// Design: a Kociemba-style two-phase solver with layered improvement.
+//   Core: two-phase IDA* (phase 1 into the <U,D,R2,L2,F2,B2> subgroup,
+//   phase 2 inside it) enumerates phase-1 prefixes at increasing depth
+//   bounds and completes each G1 leaf inside the incumbent total, so the
+//   best solution seen only shrinks. The inverse cube is solved the same
+//   way and the better of the two is kept.
+//   Axes: the same pipeline also runs on the cube conjugated by two
+//   whole-cube rotations, which puts the R/L and F/B face pairs on the
+//   phase-1 axis and reaches decompositions the U/D frame cannot.
+//   Improvement: large-neighbourhood re-solves (fix a prefix, re-solve the
+//   tail against a strict length target; likewise for suffixes via the
+//   inverse), window re-solves (replace a middle window by a shorter
+//   sequence with the same net transformation) and an exact
+//   meet-in-the-middle window polish. Every search is told the length it
+//   must beat, which prunes the enumeration hard.
+//   Everything is budgeted by node counters only: no clock, no
+//   randomness, so two runs write identical bytes.
 //
 // The cube model is the standard cubie model: corners URF UFL ULB UBR DFR DLF
 // DBL DRB, edges UR UF UL UB DR DF DL DB FR FL BL BR, facelet order U R F D L
@@ -39,18 +46,29 @@ const solvedCubie = (): Cubie => ({
   ep: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 });
 
-/** c := c * m (apply m after c), in place on fresh arrays assigned back. */
+const _tcp = new Array<number>(8), _tco = new Array<number>(8);
+const _tep = new Array<number>(12), _teo = new Array<number>(12);
+/** c := c * m (apply m after c), in place via scratch buffers. */
 function multiply(c: Cubie, m: { cp: number[]; co: number[]; ep: number[]; eo: number[] }): void {
-  const cp = new Array<number>(8), co = new Array<number>(8);
-  for (let i = 0; i < 8; i++) { const s = m.cp[i]; cp[i] = c.cp[s]; co[i] = (c.co[s] + m.co[i]) % 3; }
-  const ep = new Array<number>(12), eo = new Array<number>(12);
-  for (let i = 0; i < 12; i++) { const s = m.ep[i]; ep[i] = c.ep[s]; eo[i] = (c.eo[s] + m.eo[i]) & 1; }
-  c.cp = cp; c.co = co; c.ep = ep; c.eo = eo;
+  for (let i = 0; i < 8; i++) { const s = m.cp[i]; _tcp[i] = c.cp[s]; _tco[i] = (c.co[s] + m.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { const s = m.ep[i]; _tep[i] = c.ep[s]; _teo[i] = (c.eo[s] + m.eo[i]) & 1; }
+  for (let i = 0; i < 8; i++) { c.cp[i] = _tcp[i]; c.co[i] = _tco[i]; }
+  for (let i = 0; i < 12; i++) { c.ep[i] = _tep[i]; c.eo[i] = _teo[i]; }
 }
+// All 18 moves as single cubies, so applyMove is one multiply, not up to 3.
+const MOVE_CUBIE: Cubie[] = (() => {
+  const out: Cubie[] = [];
+  for (let f = 0; f < 6; f++) {
+    const acc = solvedCubie();
+    for (let p = 0; p < 3; p++) {
+      multiply(acc, BASIC[f]);
+      out.push({ cp: acc.cp.slice(), co: acc.co.slice(), ep: acc.ep.slice(), eo: acc.eo.slice() });
+    }
+  }
+  return out;
+})();
 function applyMove(c: Cubie, mv: number): void {
-  const b = BASIC[(mv / 3) | 0];
-  const n = (mv % 3) + 1;
-  for (let k = 0; k < n; k++) multiply(c, b);
+  multiply(c, MOVE_CUBIE[mv]);
 }
 const invMove = (mv: number): number => (mv - (mv % 3)) + ((mv % 3) === 1 ? 1 : 2 - (mv % 3));
 
@@ -280,11 +298,12 @@ function simplify(moves: number[]): number[] {
 let stageANodes = 0;
 let stageABudget = 0;
 
+let P2_ATTEMPT_CAP = 250000;
 function phase2Search(cperm: number, udperm: number, slicePerm: number, limit: number, out: number[]): boolean {
   // IDA* inside G1; returns true and fills `out` when a completion of length <= limit exists.
   // One attempt may burn at most ATTEMPT_CAP stage-A nodes, so a single hard
   // phase-1 leaf cannot eat the whole stage-A budget.
-  const ATTEMPT_CAP = 250000;
+  const ATTEMPT_CAP = P2_ATTEMPT_CAP;
   const startNodes = stageANodes;
   let bound = Math.max(
     pruneCpermSlice[cperm * 24 + slicePerm],
@@ -314,7 +333,7 @@ function phase2Search(cperm: number, udperm: number, slicePerm: number, limit: n
   return false;
 }
 
-function twoPhase(cube: Cubie): number[] | null {
+function twoPhase(cube: Cubie, maxLen = 25): number[] | null {
   const startTwist = twistOf(cube.co), startFlip = flipOf(cube.eo), startSlice = sliceOf(cube.ep);
   const h0 = Math.max(
     pruneSliceTwist[startSlice * N_TWIST + startTwist],
@@ -328,7 +347,8 @@ function twoPhase(cube: Cubie): number[] | null {
   // Enumerate phase-1 prefixes reaching G1 at increasing depth bounds; at
   // each G1 leaf, try to complete phase 2 strictly inside the incumbent
   // total. The incumbent only shrinks, so later attempts are cheaper.
-  let bestLen = 25;
+  // maxLen is an exclusive bound: only solutions shorter than it are kept.
+  let bestLen = maxLen;
   const dfs = (twist: number, flip: number, slice: number, g: number, d1: number, lastFace: number): void => {
     if (stageANodes > stageABudget) return;
     stageANodes++;
@@ -364,7 +384,9 @@ function twoPhase(cube: Cubie): number[] | null {
 
   // Enumerate until the stage-A node budget runs out; the best complete
   // solution seen is kept (the first one found already guarantees an answer).
-  for (let d1 = h0; d1 <= 12; d1++) {
+  // A phase-1 prefix of depth >= bestLen can never complete inside the
+  // bound, so the depth loop stops there too.
+  for (let d1 = h0; d1 <= 12 && d1 < bestLen; d1++) {
     dfs(startTwist, startFlip, startSlice, 0, d1, -1);
     if (stageANodes > stageABudget) break;
   }
@@ -386,22 +408,23 @@ const cloneCube = (c: Cubie): Cubie => ({ cp: c.cp.slice(), co: c.co.slice(), ep
 let workLeft = 0;
 let cubeCap = 0;
 
-/** Enumerated two-phase solve of `cube`, spending at most `want` nodes. */
-function enumSolve(cube: Cubie, want: number): number[] | null {
+/** Enumerated two-phase solve of `cube`, spending at most `want` nodes.
+ *  With maxLen set, only a solution strictly shorter than maxLen counts. */
+function enumSolve(cube: Cubie, want: number, maxLen?: number): number[] | null {
   const budget = Math.min(want, workLeft, cubeCap);
   if (budget <= 0) return null;
   stageANodes = 0;
   stageABudget = budget;
-  const sol = twoPhase(cube);
+  const sol = twoPhase(cube, maxLen);
   workLeft -= stageANodes;
   cubeCap -= stageANodes;
   return sol;
 }
 
 /** Best enumerated two-phase solution of the cube or its inverse. */
-function bestTwoPhase(cube: Cubie, want: number): number[] | null {
-  let best = enumSolve(cube, want);
-  const inv = enumSolve(inverseOf(cube), want);
+function bestTwoPhase(cube: Cubie, want: number, maxLen?: number): number[] | null {
+  let best = enumSolve(cube, want, maxLen);
+  const inv = enumSolve(inverseOf(cube), want, maxLen);
   if (inv) {
     const converted = invertSolution(inv);
     if (!best || converted.length < best.length) best = converted;
@@ -427,11 +450,49 @@ function lns(cube: Cubie, incumbent: number[]): number[] {
       if (k <= 0 || k >= best.length) continue;
       const state = cloneCube(cube);
       for (let i = 0; i < k; i++) applyMove(state, best[i]);
-      const tail = bestTwoPhase(state, 220000);
+      const tail = bestTwoPhase(state, 220000, best.length - k);
       if (tail && k + tail.length < best.length) {
         best = simplify(best.slice(0, k).concat(tail));
         improved = true;
         break;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Window re-solve: replace a contiguous window of the incumbent by a
+ * shorter sequence with the same net transformation. The window's
+ * transformation W is computed on a solved cube; solving the cube
+ * inverseOf(W) yields exactly the sequences whose net effect is W, and
+ * the two-phase search is told to accept only lengths below the window
+ * size. Unlike the prefix re-solves in lns(), this reaches the middle of
+ * the solution too. Exact: the spliced sequence solves the same cube.
+ */
+function windowResolve(sol: number[]): number[] {
+  let best = sol;
+  let improved = true;
+  let attempts = 0;
+  while (improved && cubeCap > 0 && attempts < 48) {
+    improved = false;
+    outer:
+    for (const w of [15, 13, 11, 9]) {
+      if (w >= best.length) continue;
+      for (let i = 0; i + w <= best.length; i++) {
+        if (cubeCap <= 0 || attempts >= 48) break outer;
+        attempts++;
+        const W = solvedCubie();
+        for (let j = i; j < i + w; j++) applyMove(W, best[j]);
+        const rep = bestTwoPhase(inverseOf(W), 160000, w);
+        if (rep && rep.length < w) {
+          const cand = simplify(best.slice(0, i).concat(rep, best.slice(i + w)));
+          if (cand.length < best.length) {
+            best = cand;
+            improved = true;
+            break outer;
+          }
+        }
       }
     }
   }
@@ -515,20 +576,95 @@ function polish(moves: number[]): number[] {
   return sol;
 }
 
-function solveCube(cube: Cubie): number[] {
+// ------------------------------------- whole-cube rotations (axis variants)
+
+// The two-phase decomposition is tied to the U/D axis. Solving the same
+// cube conjugated by a whole-cube rotation puts a different pair of faces
+// on that axis and reaches decompositions the identity frame cannot.
+// A rotation is applied at the facelet level: permute the stickers by
+// where each one lands under the rotation, then rename the colours by
+// where each face's centre landed, which turns the physical rotation
+// into a fixed-frame conjugation (a valid cube again). Solutions found
+// in the rotated frame map back through the face permutation.
+const ROT_LAND: Record<string, number[]> = {
+  Rz: [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51],
+  Rx: [18, 19, 20, 21, 22, 23, 24, 25, 26, 15, 12, 9, 16, 13, 10, 17, 14, 11, 27, 28, 29, 30, 31, 32, 33, 34, 35, 53, 52, 51, 50, 49, 48, 47, 46, 45, 38, 41, 44, 37, 40, 43, 36, 39, 42, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+};
+const ROT_RENAME: Record<string, number[]> = { Rz: [4, 0, 2, 1, 3, 5], Rx: [2, 1, 3, 5, 4, 0] };
+const ROT_FACEBACK: Record<string, number[]> = { Rz: [1, 3, 2, 4, 0, 5], Rx: [5, 1, 0, 2, 4, 3] };
+
+function toFacelets(c: Cubie): string {
+  const s = new Array<string>(54).fill('');
+  for (let i = 0; i < 8; i++) {
+    for (let k = 0; k < 3; k++) s[CORNER_FACELET[i][(c.co[i] + k) % 3]] = CORNER_COLOR[c.cp[i]][k];
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = EDGE_COLOR[c.ep[i]][0], b = EDGE_COLOR[c.ep[i]][1];
+    s[EDGE_FACELET[i][c.eo[i]]] = a;
+    s[EDGE_FACELET[i][1 - c.eo[i]]] = b;
+  }
+  for (let f = 0; f < 6; f++) s[9 * f + 4] = FACE_NAME[f];
+  return s.join('');
+}
+
+function rotateCube(c: Cubie, frame: string): Cubie {
+  const s = toFacelets(c);
+  const land = ROT_LAND[frame], rename = ROT_RENAME[frame];
+  const out = new Array<string>(54);
+  for (let i = 0; i < 54; i++) out[land[i]] = s[i];
+  for (let j = 0; j < 54; j++) out[j] = FACE_NAME[rename[FACE_NAME.indexOf(out[j])]];
+  return fromFacelets(out.join(''));
+}
+
+const mapBackMoves = (sol: number[], frame: string): number[] => {
+  const fm = ROT_FACEBACK[frame];
+  return sol.map((m) => fm[(m / 3) | 0] * 3 + (m % 3));
+};
+
+/** Run fn with the per-cube node cap temporarily lowered to `cap`. */
+function spendCap<T>(cap: number, fn: () => T): T {
+  const before = cubeCap;
+  cubeCap = Math.min(before, cap);
+  const r = fn();
+  const spent = Math.min(before, cap) - cubeCap;
+  cubeCap = before - spent;
+  return r;
+}
+
+/** Two-phase solve plus prefix/suffix re-solve improvement, one frame. */
+function pipeline(cube: Cubie): number[] | null {
   let best = bestTwoPhase(cube, 600000);
-  if (!best) throw new Error('two-phase found no solution');
+  if (!best) return null;
   best = lns(cube, best);
   const invCube = inverseOf(cube);
   const invBest = lns(invCube, invertSolution(best));
   const converted = invertSolution(invBest);
   if (converted.length < best.length) best = converted;
-  const polished = polish(best);
-  if (polished.length < best.length) {
-    best = lns(cube, polished);
-    const again = polish(best);
-    if (again.length < best.length) best = again;
+  return best;
+}
+
+const STAGE_ID = 3400000;
+const STAGE_FRAME = 700000;
+function solveCube(cube: Cubie): number[] {
+  // Identity frame first, with the largest share of the cube's budget.
+  let best = spendCap(STAGE_ID, () => pipeline(cube));
+  if (!best) throw new Error('two-phase found no solution');
+  best = polish(best);
+  // The same cube on the other two phase-1 axes, with smaller shares;
+  // their incumbents compete with the identity frame's.
+  for (const frame of ['Rz', 'Rx']) {
+    if (cubeCap <= 0) break;
+    const solF = spendCap(STAGE_FRAME, () => pipeline(rotateCube(cube, frame)));
+    if (solF) {
+      const sol = mapBackMoves(solF, frame);
+      if (sol.length < best.length) best = polish(sol);
+    }
   }
+  // Whatever budget remains goes to the winner, in the identity frame.
+  best = lns(cube, best);
+  best = windowResolve(best);
+  const again = polish(best);
+  if (again.length < best.length) best = again;
   return simplify(best);
 }
 
